@@ -204,22 +204,57 @@ function tradeRatioLabel(execution) {
   return execution?.gapPercent > 0 ? '按压力退出价的盈亏比' : execution?.costBps > 0 ? '扣成本后的盈亏比' : '情景盈亏比';
 }
 
-function tradeScenarioRows(ctx, result, stopLabel) {
+function tradeScenarioRows(ctx, result, stopLabel, showBudgetLoss = true) {
+  const hasStressExit = result.gapPercent > 0;
   return [
-    [stopLabel, ctx.money(result.risk)],
-    ...(result.gapPercent > 0 ? [[`按 ${formatPrice(result.budgetExit, ctx.displayedCurrency)} 退出的损失`, ctx.money(result.budgetRisk)]] : []),
+    ...(showBudgetLoss || hasStressExit ? [[stopLabel, ctx.money(result.risk)]] : []),
+    ...(showBudgetLoss && hasStressExit ? [[`按 ${formatPrice(result.budgetExit, ctx.displayedCurrency)} 退出的损失`, ctx.money(result.budgetRisk)]] : []),
     ['按目标价退出的净损益', ctx.signedMoney(result.reward)],
   ];
 }
 
-export function renderTradeResult(ctx) {
-  if (ctx.privateAmounts) return '<p class="private-panel">仓位、投入和盈亏测算已隐藏</p>';
-  const result = ctx.trade;
+function tradeReviewLoss(ctx, plan) {
+  if (!plan) return '—';
+  const pressure = plan.gapPercent > 0 && hasNumber(plan.budgetRisk);
+  const loss = pressure ? plan.budgetRisk : plan.risk;
+  if (!hasNumber(loss)) return '—';
+  const exit = pressure ? plan.budgetExit : plan.stop;
+  const label = pressure ? '压力退出' : '按止损价退出';
+  return `${escape(ctx.money(loss))}<small>${label}${hasNumber(exit) ? ' · ' + escape(formatPrice(exit, ctx.displayedCurrency)) : ''}</small>`;
+}
+
+function renderTradeReview(ctx, result) {
+  const { record, edited } = ctx.tradeReview;
+  const saved = { ...record.result, ...record };
+  const snapshotTime = Number.isFinite(Date.parse(record.createdAt))
+    ? `<time datetime="${escape(record.createdAt)}">${escape(readableDate(record.createdAt))}</time>`
+    : '保存时间未记录';
+  const clear = '<button type="button" class="link-button ws-trade-review-close" data-action="clear-trade-review">关闭对照</button>';
+  const header = `<header><div><h3 id="trade-review-title" tabindex="-1">${escape(record.symbol)} 计划复核</h3><span>${snapshotTime}</span></div>${clear}</header>`;
+  if (ctx.privateAmounts) return `<section class="ws-trade-review" aria-labelledby="trade-review-title">${header}<p>仓位、投入和盈亏测算已隐藏。</p></section>`;
   const ready = result?.valid;
-  return `<div class="ws-result-lead"><span>预算内买入数量${ctx.tradeDemo ? ' · 演示组合' : ''}</span><strong>${ready ? ctx.number(result.shares) : '—'} <small>股</small></strong>
-    <p>${escape(positionLimitNote(ctx, result))}</p></div>
-    ${ready ? facts([['投入金额', ctx.money(result.investment)], [tradeRatioLabel(result), `${result.ratio.toFixed(2)} : 1`],
-      ...tradeScenarioRows(ctx, result, '按止损价退出的损失')]) : ''}
+  const shares = (plan) => escape(valueOrDash(plan?.shares, (value) => `${ctx.number(value)} 股`));
+  const investment = (plan) => escape(valueOrDash(plan?.investment, ctx.money));
+  const current = ready ? { ...result, stop: Number(ctx.tradeInputs.stop) } : null;
+  return `<section class="ws-trade-review" aria-labelledby="trade-review-title">${header}
+    <p>${edited ? '当前列按修改后的参数及当前组合重算。' : '当前列按原计划及当前组合重算。'}${ctx.tradeDemo ? ' 当前使用演示组合。' : ''}</p>
+    <table aria-label="交易计划测算对照"><thead><tr><th scope="col">测算项</th><th scope="col">保存时</th><th scope="col">当前重算</th></tr></thead>
+    <tbody><tr><th scope="row">买入数量</th><td>${shares(saved)}</td><td>${shares(current)}</td></tr>
+      <tr><th scope="row">投入金额</th><td>${investment(saved)}</td><td>${investment(current)}</td></tr>
+      <tr><th scope="row">退出损失</th><td>${tradeReviewLoss(ctx, saved)}</td><td>${tradeReviewLoss(ctx, current)}</td></tr></tbody></table>
+    <p class="ws-trade-review-limit">${escape(positionLimitNote(ctx, result))}</p>
+  </section>`;
+}
+
+export function renderTradeResult(ctx) {
+  const result = ctx.trade;
+  const review = ctx.tradeReview ? renderTradeReview(ctx, result) : '';
+  if (ctx.privateAmounts) return review || '<p class="private-panel">仓位、投入和盈亏测算已隐藏</p>';
+  const ready = result?.valid;
+  return `${review || `<div class="ws-result-lead"><span>预算内买入数量${ctx.tradeDemo ? ' · 演示组合' : ''}</span><strong>${ready ? ctx.number(result.shares) : '—'} <small>股</small></strong>
+    <p>${escape(positionLimitNote(ctx, result))}</p></div>`}
+    ${ready ? facts([...(review ? [] : [['投入金额', ctx.money(result.investment)]]),
+      [tradeRatioLabel(result), `${result.ratio.toFixed(2)} : 1`], ...tradeScenarioRows(ctx, result, '按止损价退出的损失', !review)]) : ''}
     ${ready ? `<details class="ws-analysis-details"><summary>仓位计算依据</summary>${facts(positionBudgetDetails(ctx, result))}
       <p class="ws-footnote">按所填的费用及滑点估算，实际成交价可能继续偏离。</p></details>` : ''}`;
 }
@@ -238,7 +273,7 @@ function tradesPage(ctx) {
     const record = `data-id="${escape(trade.id)}"`;
     return `<tr role="row"><th class="ws-plan-identity" scope="row">${escape(trade.symbol)}</th><td role="cell" data-label="入场价">${privateValue(privateAmounts, trade.entry, planMoney)}</td><td role="cell" data-label="目标价">${privateValue(privateAmounts, trade.target, planMoney)}</td><td role="cell" data-label="止损价">${privateValue(privateAmounts, trade.stop, planMoney)}</td><td role="cell" data-label="买入数量">${privateValue(privateAmounts, trade.shares ?? trade.result?.shares, ctx.number)}</td><td role="cell" class="ws-plan-actions"><div class="ws-row-actions">${iconAction(ctx, `复核 ${trade.symbol} 计划`, 'review-trade', 'arrow', record)}${iconAction(ctx, `删除 ${trade.symbol} 计划`, 'delete-trade', 'trash', record)}</div></td></tr>`;
   }).join('')}</tbody></table></div>` : empty('暂无已保存计划。');
-  const results = `<div id="trade-results" class="ws-results" aria-live="polite">${renderTradeResult(ctx)}</div><div class="ws-result-actions">${action(ctx, '保存交易计划', 'save-trade', { icon: 'bookmark', primary: true })}</div>`;
+  const results = `<div id="trade-results" class="ws-results" tabindex="-1" aria-live="polite">${renderTradeResult(ctx)}</div><div class="ws-result-actions">${action(ctx, '保存交易计划', 'save-trade', { icon: 'bookmark', primary: true })}</div>`;
   return `${heading('交易工作台')}<div class="ws-grid ws-grid-trade">${section('交易参数', form)}${section('仓位计算', results, '', 'ws-calculation')}</div>${section('已保存计划', tradeRows, `<span class="ws-section-meta">${state.trades?.length ?? 0} 笔计划</span>`, 'ws-spaced')}`;
 }
 
@@ -547,18 +582,68 @@ function renderConditions(ctx) {
     ${ctx.strategy.uncertainty?.length ? `<p class="ws-footnote">${ctx.strategy.uncertainty.map(escape).join('；')}</p>` : ''}</section>`;
 }
 
+function renderDecisionPrice(ctx) {
+  const { strategy } = ctx;
+  const price = (value) => formatPrice(value, strategy.currency);
+  const { decisionPrice: line, plan } = strategy;
+  if (!line || ![line.stop, line.target, line.observedZone?.low, plan?.entry].some(hasNumber)) {
+    return `<section class="ws-decision-missing"><div><h3>建立价格计划</h3><p>导入日线以核对支撑与目标，或填写入场、失效和目标价做独立试算。</p></div>
+      <div class="ws-actions">${action(ctx, '导入日线', 'import-history', { icon: 'upload' })}
+      ${action(ctx, '填写计划价位', 'research-edit-levels')}</div></section>`;
+  }
+  const { observedZone, eligibleZone, quotePrice, quoteRatio, maxEntry, minimumRatio, stop, target, source } = line;
+  const manual = source === 'manual';
+  const clipped = observedZone && (!eligibleZone || observedZone.low !== eligibleZone.low || observedZone.high !== eligibleZone.high);
+  const rangeLabel = (zone) => zone.low === zone.high ? price(zone.low) : `${price(zone.low)} – ${price(zone.high)}`;
+  const levels = [
+    ...(hasNumber(stop) ? [['失效价', price(stop)]] : []),
+    ...(hasNumber(target) ? [['目标价', price(target)]] : []),
+    ...(manual && hasNumber(plan?.entry) ? [['手填入场', price(plan.entry)]] : []),
+    ...(clipped ? [['日线观察区', rangeLabel(observedZone)]] : []),
+    ...(eligibleZone ? [[clipped ? '满足盈亏比的区间' : '计划入场区间', rangeLabel(eligibleZone)]] : []),
+  ];
+  const plot = hasNumber(stop) && hasNumber(target) && stop < target;
+  const onScale = (value) => hasNumber(value) && value >= stop && value <= target;
+  const offset = (value) => Math.max(0, Math.min(100, (value - stop) / (target - stop) * 100));
+  const band = (zone, type) => zone ? `<span class="ws-decision-band" data-band="${type}" style="--from:${offset(zone.low)}%;--span:${Math.max(0, offset(zone.high) - offset(zone.low))}%"></span>` : '';
+  const marker = (value, type) => onScale(value) ? `<i class="ws-decision-marker" data-marker="${type}" style="--at:${offset(value)}%"></i>` : '';
+  const quoteDetail = {
+    invalidated: '报价已触及或低于失效价。',
+    'target-reached': '报价已触及或越过目标价。',
+    'above-max': '报价高于盈亏比上限。',
+    'above-zone': manual ? '报价高于手填入场价。' : '报价高于计划区间。',
+    'below-zone': manual ? '报价低于手填入场价。' : '报价低于计划区间。',
+    'in-zone': manual ? '报价已到手填入场价。' : '报价在计划区间内。',
+    'no-eligible': '观察区间内无符合盈亏比要求的价格。',
+    'no-goal': '目标或失效价待确认。',
+  }[line.quotePosition];
+  const quoteSummary = hasNumber(ctx.quote?.price)
+    ? `${escape(price(ctx.quote.price))} · ${quoteSourceLink(ctx.quote, ctx.symbol)} ${quoteDate(ctx.quote)}` : '';
+  const ratioLabel = hasNumber(minimumRatio) ? `${minimumRatio.toFixed(2)} 倍对应的价格上限` : '';
+  return `<section class="ws-decision-price" aria-label="入场与失效价格"><header class="ws-decision-head">
+    <div><h3>${manual ? '手填价格情景' : '入场与失效价格'}</h3>
+    ${hasNumber(plan?.ratio) ? `<p>${tradeRatioLabel(plan.execution)} <b>${plan.ratio.toFixed(2)} : 1</b></p>` : ''}</div>
+    ${ratioLabel && hasNumber(maxEntry) ? `<div class="ws-decision-ceiling"><span>${ratioLabel}</span><strong>约 ${escape(price(maxEntry))}</strong></div>` : ''}</header>
+    ${plot ? `<div class="ws-decision-plot" aria-hidden="true">
+      <div class="ws-decision-rail">${band(observedZone, 'observed')}${band(eligibleZone, 'eligible')}
+      ${marker(manual ? plan?.entry : maxEntry, 'entry')}${marker(quotePrice, 'quote')}</div>
+      <div class="ws-decision-axis"><span>失效价</span><span>目标价</span></div>
+      ${observedZone || onScale(quotePrice) ? `<div class="ws-decision-key">${eligibleZone ? '<span data-key="eligible">计划区间</span>' : observedZone ? '<span data-key="observed">日线观察区</span>' : ''}${clipped && eligibleZone ? '<span data-key="observed">日线观察区</span>' : ''}${onScale(quotePrice) ? '<span data-key="quote">报价</span>' : ''}</div>` : ''}</div>` : ''}
+    ${levels.length ? `<dl class="ws-decision-facts">${levels.map(([label, value]) => `<div><dt>${label}</dt><dd>${escape(value)}</dd></div>`).join('')}</dl>` : ''}
+    ${clipped && !eligibleZone && !quoteDetail ? '<p class="ws-decision-state">观察区内无符合当前盈亏比要求的价格。</p>' : ''}
+    ${quoteSummary ? `<div class="ws-decision-quote"><p><strong>${hasNumber(quotePrice) ? '可核验报价' : '最近报价'} </strong>${quoteSummary}</p>
+    ${hasNumber(quoteRatio) || quoteDetail ? `<p>${hasNumber(quoteRatio) ? `按此报价的情景盈亏比 <b>${quoteRatio.toFixed(2)} : 1</b>${quoteDetail ? ' · ' : ''}` : ''}${escape(quoteDetail)}</p>` : ''}
+    </div>` : ''}</section>`;
+}
+
 function renderResearchOverview(ctx) {
   const { strategy } = ctx;
-  const { entry, target, stop, ratio, decision, horizons } = strategy;
+  const { decision, horizons } = strategy;
   const horizon = horizons?.find(({ key }) => key === (strategy.horizon ?? ctx.researchInputs?.horizon ?? 'mid'));
-  const zone = strategy.plan?.entryZone ?? horizon?.entryZone;
   const event = strategy.conditions?.find(({ key }) => key === 'events');
   const leadNews = ctx.newsContext?.[0];
   const size = strategy.plan?.size;
   const manual = strategy.plan?.source === 'manual';
-  const price = (value) => formatPrice(value, strategy.currency);
-  const levels = [[manual ? '手填入场' : '入场区间', zone && zone.low !== zone.high ? `${price(zone.low)} – ${price(zone.high)}` : price(entry)],
-    [manual ? '手填目标' : '目标情景', price(target)], [manual ? '手填失效' : '失效价', price(stop)]];
   const transferIsPrimary = strategy.canTransfer && (!manual || decision?.status === 'opportunity');
   const nextView = decision?.nextView ?? 'basis';
   const nextLabel = { evidence: '查看数据', basis: '查看依据', tracking: '查看跟踪' }[nextView];
@@ -566,15 +651,13 @@ function renderResearchOverview(ctx) {
     ? action(ctx, manual ? '带入手填情景' : '带入交易工作台', 'use-strategy', { icon: 'arrow-up-right', primary: true })
     : action(ctx, nextLabel, 'research-tab', { icon: nextView === 'tracking' ? 'bookmark' : 'activity', data: `data-research-tab="${nextView}"` });
   const briefSize = size?.valid && !ctx.privateAmounts ? size.shares > 0
-    ? `${size.demo ? '演示 · ' : ''}预算内 ${ctx.number(size.shares)} 股 · ${ctx.money(size.investment)}`
+    ? `${size.demo ? '演示 · ' : ''}${ctx.number(size.shares)} 股 · 估算损失 ${ctx.money(size.budgetRisk)} / 风险预算 ${ctx.money(size.budget)}`
     : positionLimitNote(ctx, size) : '';
   const transferManual = manual && strategy.canTransfer && !transferIsPrimary;
-  const quoteSummary = hasNumber(ctx.quote?.price) ? `${escape(price(ctx.quote.price))} · ${quoteSourceLink(ctx.quote, ctx.symbol)} ${quoteDate(ctx.quote)}` : '';
   return `<section class="ws-research-thesis" data-status="${escape(decision?.status)}"><div class="ws-research-thesis-copy"><p>${escape(horizon?.label ?? '')}判断</p><h2>${escape(decision?.action ?? '继续观察')}</h2><p>${escape(decision?.reason ?? strategy.summary)}</p></div><div class="ws-actions">${button}</div></section>
     ${strategy.manualScenario?.valid === false ? `<p class="ws-footnote ws-research-input-note">${escape(strategy.manualScenario.reason)}</p>` : ''}
-    <dl class="ws-research-levels">${levels.map(([label, value]) => `<div><dt>${label}</dt><dd>${escape(value)}</dd></div>`).join('')}</dl>
-    ${quoteSummary ? `<p class="ws-footnote">${quoteSummary}</p>` : ''}
-    ${(hasNumber(ratio) || briefSize || transferManual) ? `<div class="ws-workspace-row ws-brief-size"><span>${hasNumber(ratio) ? `${tradeRatioLabel(strategy.plan?.execution)} ${ratio.toFixed(2)} : 1` : ''}${briefSize ? `${hasNumber(ratio) ? ' · ' : ''}${escape(briefSize)}` : ''}</span>${transferManual ? `<button type="button" class="link-button" data-action="use-strategy">带入手填情景 ${ctx.icons('arrow', 13)}</button>` : ''}</div>` : ''}
+    ${renderDecisionPrice(ctx)}
+    ${briefSize || transferManual ? `<div class="ws-workspace-row ws-decision-budget">${briefSize ? `<div><strong>组合预算</strong> <span>${escape(briefSize)}</span></div>` : ''}${transferManual ? `<button type="button" class="link-button" data-action="use-strategy">带入手填情景 ${ctx.icons('arrow', 13)}</button>` : ''}</div>` : ''}
     ${decision?.next ? `<p class="ws-research-trigger"><strong>下一步</strong><span>${escape(decision.next)}</span></p>` : ''}
     <div class="ws-research-signals">${event?.detail || leadNews ? `<div><span>近期事件</span>${event?.detail ? `<p>${escape(event.detail)}</p>` : ''}${event?.sourceLabel && event.url ? `<p>${sourceLink(event.url, event.sourceLabel + ' · 查看公告')}</p>` : ''}${leadNews ? `<p>${sourceLink(leadNews.url, leadNews.label)} <small class="ws-footnote">${escape(readableDate(leadNews.publishedAt ?? leadNews.asOf))}</small></p>` : ''}</div>` : ''}${horizon?.invalidation ? `<div><span>${manual ? '行情失效条件' : '主要风险'}</span><p>${escape(horizon.invalidation)}</p></div>` : ''}</div>
     <div class="ws-research-deep">${renderResearchSizing(ctx)}
@@ -583,8 +666,9 @@ function renderResearchOverview(ctx) {
 
 export function renderResearchResult(ctx) {
   const tab = activeTab(researchTabs, ctx.researchTab);
+  if (!ctx.symbol && !ctx.strategy?.symbol) return `<section class="ws-decision-missing"><div><h3>选择研究标的</h3><p>从自选或持仓选定标的后，可核对资料与价格计划。</p></div>${action(ctx, '添加自选', 'add-watch', { icon: 'plus' })}</section>`;
   if (tab === 'evidence') return renderEvidence(ctx);
-  if (!ctx.strategy?.symbol) return empty('从自选或持仓选择一个标的开始研究。');
+  if (!ctx.strategy?.symbol) return empty('正在准备该标的的研究数据。');
   return ({ overview: renderResearchOverview, basis: renderConditions, tracking: renderTracking })[tab](ctx);
 }
 
@@ -596,7 +680,7 @@ function researchPage(ctx) {
   const core = `${selectInput('assetType', '资产类型', [['', '自动识别'], ['equity', '股票'], ['etf', 'ETF']])}
     <div class="ws-fields">${decimalField('research', 'riskPercent', '单笔风险预算', researchInputs.riskPercent ?? 1, '%', 'min="0" max="100"')}${decimalField('research', 'amount', '投入上限（可选）', researchInputs.amount, unit, 'min="0"', ctx.privateAmounts)}</div>
     ${tradeExecutionFields('research', researchInputs)}
-    <details class="ws-analysis-details"><summary>填入自己的计划价位</summary><div class="ws-fields ws-fields-three">${decimalField('research', 'entry', '入场观察价', researchInputs.entry, unit, 'min="0"')}${decimalField('research', 'target', '目标价', researchInputs.target, unit, 'min="0"')}${decimalField('research', 'stop', '失效 / 止损价', researchInputs.stop, unit, 'min="0"')}</div></details>`;
+    <details id="research-price-inputs" class="ws-analysis-details"><summary>填入自己的计划价位</summary><div class="ws-fields ws-fields-three">${decimalField('research', 'entry', '入场观察价', researchInputs.entry, unit, 'min="0"')}${decimalField('research', 'target', '目标价', researchInputs.target, unit, 'min="0"')}${decimalField('research', 'stop', '失效 / 止损价', researchInputs.stop, unit, 'min="0"')}</div></details>`;
   const fundamentals = `
     ${ctx.strategy?.instrumentType === 'etf' ? `<div class="ws-fields">${decimalField('research', 'nav', '每份净值', researchInputs.nav, unit, 'min="0"')}${decimalField('research', 'expenseRatio', '基金年费率', researchInputs.expenseRatio, '%', 'min="0"')}</div>`
       : `<div class="ws-fields ws-fields-three">${decimalField('research', 'pe', '市盈率', researchInputs.pe, '倍')}${decimalField('research', 'fairValue', '估值基准', researchInputs.fairValue, unit, 'min="0"')}${decimalField('research', 'revenueGrowth', '营收同比', researchInputs.revenueGrowth, '%')}</div>`}

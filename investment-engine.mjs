@@ -1,7 +1,8 @@
 import { instrumentCurrency, instrumentMarket, normalizeTicker, tencentSymbol } from './instruments.mjs';
-import { indicators, tradeExecution, tradePlan } from './model.mjs';
+import { indicators, tradeEntryCeiling, tradeExecution, tradePlan } from './model.mjs';
 
 const dayMs = 86_400_000;
+const minimumEntryRatio = 1.5;
 const horizonRules = [
   { key: 'short', label: '短线', sessions: '5–15 个交易日', window: 20, fast: 10, slow: 30, holding: 10 },
   { key: 'mid', label: '中线', sessions: '约 1–3 个月', window: 60, fast: 20, slow: 50, holding: 30 },
@@ -148,10 +149,18 @@ function observedLevels(bars, rule, assumptions) {
   if (!zone.length) return { support: support.price, resistance: resistance.price, bracket: null };
   const low = zone[0], high = zone[Math.min(zone.length - 1, 1)];
   const stop = support.price, target = resistance.price;
-  const execution = tradeExecution({ ...assumptions, entry: high, stop, target });
+  const observedExecution = tradeExecution({ ...assumptions, entry: high, stop, target });
+  const maxEntry = tradeEntryCeiling(observedExecution, minimumEntryRatio);
+  const eligibleHigh = maxEntry !== null && maxEntry >= low ? Math.min(high, maxEntry) : null;
+  const execution = eligibleHigh !== null && eligibleHigh < high
+    ? tradeExecution({ ...assumptions, entry: eligibleHigh, stop, target }) : observedExecution;
+  // Allow machine round-off when deriving the ratio back from the exact entry ceiling.
+  const entryZone = eligibleHigh !== null && execution.valid && execution.ratio >= minimumEntryRatio - 1e-10
+    ? { low, high: eligibleHigh } : null;
+  const ratio = entryZone && execution.valid ? Math.max(minimumEntryRatio, execution.ratio) : null;
   return {
     support: stop, resistance: target,
-    bracket: { entryZone: { low, high }, entry: high, stop, target, ratio: execution.ratio ?? null, execution,
+    bracket: { observedZone: { low, high }, entryZone, entry: entryZone?.high ?? null, stop, target, ratio, execution, maxEntry,
       levels: { supportDate: support.row.date, resistanceDate: resistance.row.date,
         basis: '已完成日线的局部低点、邻近日线的开收盘价及已观察的局部高点' } },
   };
@@ -398,8 +407,8 @@ function statusFor(rule, observed, freshness, quote, checks, type, splitDate, vo
   if (bracket && !bracket.execution.valid) {
     return result('watch', '核对成交假设', bracket.execution.error, '修改成交成本或止损下方偏离后重新计算。');
   }
-  if (!bracket || bracket.ratio < 1.5) {
-    const reason = bracket ? `情景盈亏比为 ${bracket.ratio.toFixed(2)} 倍，低于规则的 1.50 倍。`
+  if (!bracket?.entryZone) {
+    const reason = bracket ? `观察区间内没有达到 ${minimumEntryRatio.toFixed(2)} 倍情景盈亏比的入场价。`
       : '当前观察窗缺少一组可复核的入场区间、支撑或目标价。';
     return result('wait', '继续观察价格', reason, '等待新价位形成后复算盈亏比。', 'tracking');
   }
@@ -421,6 +430,10 @@ function statusFor(rule, observed, freshness, quote, checks, type, splitDate, vo
   if (check('sentiment').status === 'fail') missing.push('市场情绪');
   const evidenceNext = missing.length ? `复核${missing.join('、')}。` : '';
   const price = Number(quote.price);
+  if (price >= bracket.target) {
+    return result('watch', '复核目标与失效价', '报价已达到或越过原计划目标价。',
+      '等待更新的目标与失效价形成后重新试算。', 'tracking');
+  }
   if (price < bracket.entryZone.low || price > bracket.entryZone.high) {
     const above = price > bracket.entryZone.high;
     const direction = above ? '高于' : '低于';
@@ -428,6 +441,8 @@ function statusFor(rule, observed, freshness, quote, checks, type, splitDate, vo
     if (held && !missing.length) return result('watch', '继续跟踪持仓，暂缓加仓',
       `最新报价仍在支撑之上，${direction}加仓观察区间。`, waiting, 'tracking',
       { positionAction: 'hold', positionLevel: invalidation });
+    if (price > bracket.maxEntry) return result('watch', '等待报价回到可接受区间',
+      '最新报价高于满足情景盈亏比门槛的价格上限。', waiting + evidenceNext, missing.length ? 'basis' : 'tracking');
     return result('watch', '等待报价进入观察区', `当前报价${direction}观察区间。`,
       waiting + evidenceNext, missing.length ? 'basis' : 'tracking');
   }
@@ -473,6 +488,35 @@ function manualScenarioFor(inputs) {
   if (!execution.valid) return { valid: false, reason: execution.error };
   return { valid: true, entryZone: { low: entry, high: entry }, entry, stop, target, ratio: execution.ratio, execution,
     levels: { supportDate: null, resistanceDate: null, basis: '手动输入的假设价位。' } };
+}
+
+function decisionPriceFor(display, manual, data, quote) {
+  const source = manual ? 'manual' : 'observed';
+  const observedZone = display.observedZone ?? null;
+  const eligibleZone = manual ? null : display.entryZone;
+  const stop = display.stop ?? display.support ?? null;
+  const target = display.target ?? display.resistance ?? null;
+  const execution = display.execution;
+  const maxEntry = manual ? tradeEntryCeiling(execution, minimumEntryRatio) : display.maxEntry ?? null;
+  const quotePrice = data.quoteStatus === 'fresh' ? positive(quote.price) : null;
+  let quoteRatio = null;
+  let quotePosition = 'unknown';
+  if (quotePrice !== null) {
+    if (stop !== null && quotePrice <= stop) quotePosition = 'invalidated';
+    else if (target !== null && quotePrice >= target) quotePosition = 'target-reached';
+    else if (!execution?.valid) quotePosition = 'no-goal';
+    else {
+      const { costBps, gapPercent } = execution;
+      quoteRatio = tradeExecution({ entry: quotePrice, stop, target, costBps, gapPercent }).ratio ?? null;
+      const zone = manual ? display.entryZone : eligibleZone;
+      if (!manual && !zone) quotePosition = 'no-eligible';
+      else if (maxEntry !== null && quotePrice > maxEntry) quotePosition = 'above-max';
+      else if (quotePrice < zone.low) quotePosition = 'below-zone';
+      else if (quotePrice > zone.high) quotePosition = 'above-zone';
+      else quotePosition = 'in-zone';
+    }
+  }
+  return { source, observedZone, eligibleZone, stop, target, maxEntry, minimumRatio: minimumEntryRatio, quotePrice, quoteRatio, quotePosition };
 }
 
 export function dailySampleIssue(dates) {
@@ -614,6 +658,7 @@ export function runInvestmentResearch({
     const stop = bracket?.stop ?? (held ? observed?.support : null) ?? null;
     return { key: rule.key, label: rule.label, sessions: rule.sessions, ...decision, trend,
       entryZone: bracket?.entryZone ?? null, entry: bracket?.entry ?? null, target: bracket?.target ?? null,
+      observedZone: bracket?.observedZone ?? null, maxEntry: bracket?.maxEntry ?? null,
       stop, ratio: bracket?.ratio ?? null, levels: bracket?.levels ?? null, execution: bracket?.execution ?? null,
       support: observed?.support ?? null, resistance: observed?.resistance ?? null,
       trigger: decision.next,
@@ -641,6 +686,7 @@ export function runInvestmentResearch({
   ];
   const manualScenario = manualScenarioFor(inputs);
   const display = manualScenario?.valid ? manualScenario : selected;
+  const decisionPrice = decisionPriceFor(display, manualScenario?.valid, data, quote);
   const canTransfer = Boolean(normalized && (manualScenario?.valid || selected.status === 'opportunity'));
   const sized = display.entry !== null && !demo && (manualScenario?.valid || selected.status !== 'invalidated')
     ? estimateSize(portfolio, display, normalized, metadata) : null;
@@ -660,7 +706,7 @@ export function runInvestmentResearch({
       positionAction: selected.positionAction ?? null, positionLevel: selected.positionLevel ?? null },
     summary: manualScenario?.valid === false ? manualScenario.reason : selected.reason,
     entry: display.entry, target: display.target, stop: display.stop, ratio: display.ratio,
-    canTransfer, levelSource: canTransfer ? plan?.source : null, plan, manualScenario,
+    canTransfer, levelSource: canTransfer ? plan?.source : null, plan, manualScenario, decisionPrice,
     scenarios: scenarioList(selected), uncertainty,
     ...(includeBacktest ? { backtest: walkForwardTradeRule(daily, selectedRule,
       { demo: demo || !historySource, costBps: inputs.costBps ?? 10 }) } : {}) };

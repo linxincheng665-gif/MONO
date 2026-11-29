@@ -538,8 +538,16 @@ export function tradeExecution({ entry, target, stop, costBps, gapPercent }) {
   if (![unitSpend, riskPerShare, budgetRiskPerShare, rewardPerShare, ratio].every(Number.isFinite) || budgetRiskPerShare <= 0) {
     return { valid: false, error: "输入超出可计算范围。" };
   }
-  return { valid: true, entryPrice, costBps: cost, gapPercent: gap, friction, unitSpend,
+  return { valid: true, entryPrice, targetPrice, costBps: cost, gapPercent: gap, friction, unitSpend,
     budgetExit, budgetRiskPerShare, riskPerShare, rewardPerShare, ratio };
+}
+
+export function tradeEntryCeiling(execution, minimumRatio) {
+  if (!execution?.valid || !Number.isFinite(minimumRatio) || minimumRatio <= 0) return null;
+  const { targetPrice, budgetExit, friction } = execution;
+  const weightedExit = budgetExit + (targetPrice - budgetExit) / (1 + minimumRatio);
+  const ceiling = weightedExit * (1 - friction) / (1 + friction);
+  return Number.isFinite(ceiling) && ceiling > 0 ? ceiling : null;
 }
 
 export function tradePlan({

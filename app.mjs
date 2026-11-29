@@ -146,6 +146,7 @@ let riskTab = 'stress';
 let riskScenario = {};
 let riskSimulation = {};
 let tradeInputs = initialTrade();
+let reviewedTrade = null;
 let dialogSubmit = null;
 let toastTimer;
 let feedStatus = 'local';
@@ -461,6 +462,7 @@ function refreshTrend() {
 function buildContext() {
   const portfolio = scopedPortfolio(portfolioCurrency);
   const tradePortfolio = tradePortfolioContext(tradeInputs.symbol, scopedPortfolio(instrumentCurrency(tradeInputs.symbol)));
+  const tradeReview = page === 'trades' ? tradeReviewContext() : null;
   const summary = portfolioSummary(portfolio);
   const history = dailyHistory(symbol).bars;
   const researchInputs = state.research[symbol] ?? {};
@@ -502,7 +504,7 @@ function buildContext() {
     summary, symbol, quote, orderBook, extendedQuotes: extendedQuotesFor(symbol), extendedQuotesFor,
     marketFilter, exchangeLabel, marketStatus: signal.status, marketLabel: signal.label, alpacaFeed: alpacaConfig?.feed,
     history, indicators: indicators(history), tradeInputs, researchInputs,
-    trade: tradePlan({ ...tradeInputs, ...tradePortfolio }), tradeCash: tradePortfolio.cash, tradeDemo: tradePortfolio.demo,
+    trade: tradePlan({ ...tradeInputs, ...tradePortfolio }), tradeReview, tradeCash: tradePortfolio.cash, tradeDemo: tradePortfolio.demo,
     shock, stress, strategy, diagnostics, alternative, riskLab, riskTab, riskScenario: scenario, riskSimulation: simulation,
     watchQuotes, journal: state.strategyJournal[journalKey], alerts: state.researchAlerts.filter((alert) => alert.symbol === symbol),
     evidence, evidenceState: researchRequests.get(symbol)?.loading ?? false,
@@ -869,7 +871,7 @@ function renderShell() {
     <aside class="sidebar" id="mobile-drawer" aria-label="工作空间菜单">
       <div class="drawer-head"><a class="brand" href="#overview" aria-label="MONO 首页"><span>MONO</span><i aria-hidden="true"></i><img class="workspace-monogram" src="mono-icon.svg" alt="" width="32" height="32"></a><button class="icon-button" data-action="close-menu" aria-label="关闭导航">${icons('close', 19)}</button></div>
       <nav aria-label="主导航">${nav}</nav>
-      <div class="sidebar-bottom"><button class="nav-item" data-action="settings" title="数据与设置" aria-label="数据与设置">${icons('settings', 17)}<span>数据与设置</span></button><span class="version">MONO 3.3.5</span></div>
+      <div class="sidebar-bottom"><button class="nav-item" data-action="settings" title="数据与设置" aria-label="数据与设置">${icons('settings', 17)}<span>数据与设置</span></button><span class="version">MONO 3.3.6</span></div>
     </aside>
     <header class="topbar"><div class="topbar-content">
       <div class="topbar-brand">
@@ -1040,9 +1042,17 @@ function openDialog(title, fields, apply, { description = '', submit = '保存',
   chartExpanded = false;
   reopenExpandedChart = false;
   dialogSubmit = apply;
-  dialog.innerHTML = `<div class="dialog-head"><h2 id="dialog-title">${title}</h2><button type="button" class="icon-button" data-action="close-dialog" aria-label="关闭">${icons('close', 17)}</button></div><form id="dialog-form" class="dialog-content">${description ? `<p>${description}</p>` : ''}<div class="form-grid">${fields}</div><p class="form-error" role="alert" hidden></p><div class="dialog-actions">${extra}<button type="button" class="button" data-action="close-dialog">取消</button>${apply ? `<button type="submit" class="button primary">${submit}</button>` : ''}</div></form>`;
+  if (description) dialog.setAttribute('aria-describedby', 'dialog-description');
+  else dialog.removeAttribute('aria-describedby');
+  const alternatives = extra ? `<div class="dialog-alternatives">${extra}</div>` : '';
+  const confirmation = apply ? `<div class="dialog-confirm"><button type="button" class="button" data-action="close-dialog">取消</button><button type="submit" class="button primary">${submit}</button></div>` : '';
+  dialog.innerHTML = `<header class="dialog-head"><h2 id="dialog-title" tabindex="-1">${title}</h2><button type="button" class="icon-button" data-action="close-dialog" aria-label="关闭">${icons('close', 17)}</button></header>
+    <form id="dialog-form" class="dialog-content"><div class="dialog-body">
+      ${description ? `<p class="dialog-description" id="dialog-description">${description}</p>` : ''}${fields ? `<div class="form-grid">${fields}</div>` : ''}
+    </div>${extra || apply ? `<footer class="dialog-footer"><p class="form-error" role="alert" hidden></p><div class="dialog-actions">${alternatives}${confirmation}</div></footer>` : ''}</form>`;
   if (!dialog.open) dialog.showModal();
-  dialog.querySelector('input, select, .dialog-actions button')?.focus();
+  const firstField = desktopWorkspace() ? dialog.querySelector('input:not([type="file"]), select, textarea') : null;
+  (firstField ?? dialog.querySelector('#dialog-title'))?.focus({ preventScroll: true });
 }
 
 function saveChartPreferences() {
@@ -1118,7 +1128,10 @@ function updateSymbols() {
   const options = tickers();
   if (symbol && !options.includes(symbol) && !state.histories[symbol]) symbol = state.watchlist[0]?.symbol ?? state.holdings[0]?.symbol ?? '';
   if (!symbol) symbol = state.watchlist[0]?.symbol ?? state.holdings[0]?.symbol ?? '';
-  if (!options.includes(tradeInputs.symbol)) tradeInputs = initialTrade(options[0] ?? '');
+  if (!options.includes(tradeInputs.symbol)) {
+    tradeInputs = initialTrade(options[0] ?? '');
+    reviewedTrade = null;
+  }
   for (const ticker of Object.keys(state.liveQuotes)) if (!options.includes(ticker)) delete state.liveQuotes[ticker];
   for (const ticker of Object.keys(state.publicQuotes)) if (!options.includes(ticker)) delete state.publicQuotes[ticker];
   publicFeed.setSymbols(publicTickers());
@@ -1198,7 +1211,7 @@ function addWatch() {
 }
 
 function importHistory() {
-  openDialog('导入历史行情', field('symbol', '股票代码', page === 'market' ? symbol : '', 'required maxlength="24" placeholder="如 000001.SZ 或 AAPL"') + field('file', 'CSV 文件', '', 'required type="file" accept=".csv,.tsv,text/csv,text/tab-separated-values"'), async (data, form) => {
+  openDialog('导入历史行情', field('symbol', '股票代码', ['market', 'research', 'quant'].includes(page) ? symbol : '', 'required maxlength="24" placeholder="如 000001.SZ 或 AAPL"') + field('file', 'CSV 文件', '', 'required type="file" accept=".csv,.tsv,text/csv,text/tab-separated-values"'), async (data, form) => {
     const ticker = tickerValue(data.symbol);
     const file = form.elements.file.files[0];
     if (!file?.size) throw new Error('请选择非空 CSV 文件。');
@@ -1211,7 +1224,7 @@ function importHistory() {
     selectInstrument(ticker);
     updateSymbols();
     persist(`已导入 ${ticker} 的 ${rows.length} 条日线`);
-    navigate('market');
+    navigate(page === 'research' || page === 'quant' ? page : 'market');
   }, { description: '文件需包含 Date 和 Close，可同时提供 Open、High、Low、Volume。蜡烛图与历史验证使用完整、同口径的 OHLC。同日以本次导入为准。', submit: '导入行情' });
 }
 
@@ -1429,16 +1442,34 @@ function reviewSavedTrade(id) {
   const initial = initialTrade(record.symbol);
   tradeInputs = { ...initial, entry: record.entry, stop: record.stop, target: record.target,
     amount: record.amount ?? '', riskPercent: record.riskPercent ?? initial.riskPercent, costBps: record.costBps ?? '',
-    gapPercent: record.gapPercent ?? '', fractional: record.fractional ?? initial.fractional };
+    gapPercent: record.gapPercent ?? '', fractional: initial.fractional && (record.fractional ?? true) };
+  reviewedTrade = { record, inputs: tradeInputs };
   renderContent();
-  root.querySelector('#trade-entry')?.focus();
-  announce('已带入原计划，仓位按当前持仓和现金重算。');
+  root.querySelector('#trade-review-title')?.focus();
+  announce('已带入原计划，可对照保存时与当前的测算。');
+}
+
+function tradeReviewContext() {
+  if (!reviewedTrade) return null;
+  const { record, inputs } = reviewedTrade;
+  if (inputs.symbol !== tradeInputs.symbol || !state.trades.includes(record)) return null;
+  const edited = inputs.fractional !== tradeInputs.fractional
+    || ['entry', 'stop', 'target', 'riskPercent', 'costBps', 'gapPercent'].some((key) => Number(inputs[key]) !== Number(tradeInputs[key]))
+    || (inputs.amount === '') !== (tradeInputs.amount === '') || Number(inputs.amount) !== Number(tradeInputs.amount);
+  return { record, edited };
+}
+
+function clearTradeReview() {
+  reviewedTrade = null;
+  updateResults();
+  root.querySelector('#trade-results')?.focus({ preventScroll: true });
 }
 
 function useStrategy() {
   const { strategy } = buildContext();
   if (!strategy?.symbol || !strategy.canTransfer) { announce('暂无可带入的完整计划，请核对行情及价位。'); return; }
   const inputs = state.research[strategy.symbol] ?? {};
+  reviewedTrade = null;
   tradeInputs = { ...initialTrade(strategy.symbol), entry: strategy.entry, target: strategy.target, stop: strategy.stop,
     amount: inputs.amount ?? '', riskPercent: inputs.riskPercent ?? 1, costBps: inputs.costBps ?? '', gapPercent: inputs.gapPercent ?? '' };
   navigate('trades');
@@ -1812,7 +1843,11 @@ root.addEventListener('click', (event) => {
         restoreFocus(button);
       }
     }, 'research-symbol': () => navigate('research'),
-    'trade-symbol': () => { tradeInputs = { ...initialTrade(symbol), entry: quoteFor(state, symbol).source !== 'demo' ? quoteFor(state, symbol).price ?? '' : '' }; navigate('trades'); },
+    'trade-symbol': () => {
+      reviewedTrade = null;
+      tradeInputs = { ...initialTrade(symbol), entry: quoteFor(state, symbol).source !== 'demo' ? quoteFor(state, symbol).price ?? '' : '' };
+      navigate('trades');
+    },
     'market-feed': marketFeedSettings, 'import-history': importHistory, settings, 'workspace-backup': workspaceBackupDialog,
     'toggle-currency': () => {
       setPortfolioCurrency(portfolioCurrency === 'USD' ? 'CNY' : 'USD');
@@ -1834,7 +1869,8 @@ root.addEventListener('click', (event) => {
       renderShell();
       restoreFocus(button);
     },
-    'save-trade': saveTrade, 'review-trade': () => reviewSavedTrade(id), 'delete-trade': () => deleteRecord('trade', id), 'use-strategy': useStrategy,
+    'save-trade': saveTrade, 'review-trade': () => reviewSavedTrade(id), 'clear-trade-review': clearTradeReview,
+    'delete-trade': () => deleteRecord('trade', id), 'use-strategy': useStrategy,
     'research-data': configureResearch, 'research-refresh': () => { void ensureResearchEvidence(symbol, true); updateResults(); },
     'research-import': importResearchEvidence, 'research-online': resetImportedEvidence,
     'track-strategy': toggleStrategyTracking, 'add-research-alert': addResearchAlert, 'remove-research-alert': () => removeResearchAlert(id),
@@ -1871,6 +1907,11 @@ root.addEventListener('click', (event) => {
       } else navigate('research');
     },
     'research-tab': () => choosePanel('research', button.dataset.researchTab),
+    'research-edit-levels': () => {
+      choosePanel('research', 'basis');
+      root.querySelector('#research-price-inputs').open = true;
+      root.querySelector('#research-entry').focus();
+    },
     'quant-tab': () => choosePanel('quant', button.dataset.quantTab),
     'quant-run': saveQuantSettings, 'external-quant-settings': editExternalModel, 'external-quant-run': runExternalReview,
     'external-quant-cancel': () => externalRequest?.abort(),
@@ -1894,6 +1935,7 @@ root.addEventListener('input', (event) => {
   if (target.closest('#trade-form')) {
     if (target.name === 'symbol') {
       tradeInputs = initialTrade(target.value);
+      reviewedTrade = null;
       renderContent();
       root.querySelector('#trade-symbol')?.focus();
     } else updateTrade(target.form);
